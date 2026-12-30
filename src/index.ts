@@ -1,0 +1,220 @@
+import express from "express";
+import https from "node:https";
+import { readFileSync, existsSync } from "node:fs";
+import { loadConfig } from "./config.js";
+import {
+  provision, start, stop, restart, remove, updateResources,
+  loadSpec, saveSpec, logs, listDir, readFile, writeFile, deletePath,
+  type ServerSpec,
+} from "./docker.js";
+import { PanelReporter } from "./reporter.js";
+
+const config = loadConfig();
+const reporter = new PanelReporter(config);
+const app = express();
+app.use(express.json({ limit: "25mb" }));
+
+// ---- auth: every endpoint requires the node secret ----
+app.use((req, res, next) => {
+  const auth = req.headers.authorization ?? "";
+  if (auth !== `Bearer ${config.nodeSecret}`) {
+    res.status(401).json({ error: "unauthorized" });
+    return;
+  }
+  next();
+});
+
+app.get("/health", (_req, res) => res.json({ ok: true, node: config.nodeName }));
+
+const uuidParam = (req: express.Request) => String(req.params.uuid ?? "");
+const uuidRe = /^[a-zA-Z0-9-]{8,64}$/;
+
+function validUuid(req: express.Request, res: express.Response): boolean {
+  if (!uuidRe.test(uuidParam(req))) {
+    res.status(400).json({ error: "invalid uuid" });
+    return false;
+  }
+  return true;
+}
+
+// Provision (create-or-recreate) a server container from a full spec.
+app.post("/v1/servers/:uuid/provision", async (req, res) => {
+  if (!validUuid(req, res)) return;
+  const body = req.body as Partial<ServerSpec>;
+  const spec: ServerSpec = {
+    uuid: uuidParam(req),
+    name: String(body.name ?? uuidParam(req)),
+    image: String(body.image ?? ""),
+    startupCommand: String(body.startupCommand ?? ""),
+    env: (body.env ?? {}) as Record<string, string>,
+    memoryMb: Number(body.memoryMb ?? 1024),
+    cpuPercent: Number(body.cpuPercent ?? 100),
+    diskMb: Number(body.diskMb ?? 5120),
+    ports: Array.isArray(body.ports) ? body.ports : [],
+    crashRecovery: body.crashRecovery !== false,
+  };
+  if (!spec.image) return res.status(400).json({ error: "image is required" });
+  try {
+    saveSpec(config.dataDir, spec);
+    const result = await provision(spec, config.dataDir);
+    reporter.trackServer(spec);
+    res.json(result);
+  } catch (e) {
+    console.error(`[agent] provision ${uuidParam(req)} failed:`, e);
+    res.status(500).json({ ok: false, error: e instanceof Error ? e.message : "provision failed" });
+  }
+});
+
+app.post("/v1/servers/:uuid/start", async (req, res) => {
+  if (!validUuid(req, res)) return;
+  try { res.json(await start(uuidParam(req))); }
+  catch (e) { res.status(500).json({ ok: false, error: String(e) }); }
+});
+
+app.post("/v1/servers/:uuid/stop", async (req, res) => {
+  if (!validUuid(req, res)) return;
+  reporter.markExpectedStop(uuidParam(req));
+  try { res.json(await stop(uuidParam(req))); }
+  catch (e) { res.status(500).json({ ok: false, error: String(e) }); }
+});
+
+app.post("/v1/servers/:uuid/restart", async (req, res) => {
+  if (!validUuid(req, res)) return;
+  try { res.json(await restart(uuidParam(req))); }
+  catch (e) { res.status(500).json({ ok: false, error: String(e) }); }
+});
+
+// reinstall = reprovision from the stored spec (fresh container, same config)
+app.post("/v1/servers/:uuid/reinstall", async (req, res) => {
+  if (!validUuid(req, res)) return;
+  const uuid = uuidParam(req);
+  const spec = loadSpec(config.dataDir, uuid);
+  if (!spec) return res.status(404).json({ ok: false, error: "no spec stored for server" });
+  reporter.markExpectedStop(uuid);
+  try {
+    await remove(uuid, config.dataDir);
+    // keep spec file — remove() deletes the whole dir, so rewrite it
+    saveSpec(config.dataDir, spec);
+    const result = await provision(spec, config.dataDir);
+    reporter.trackServer(spec);
+    res.json(result);
+  } catch (e) {
+    console.error(`[agent] reinstall ${uuidParam(req)} failed:`, e);
+    res.status(500).json({ ok: false, error: e instanceof Error ? e.message : "reinstall failed" });
+  }
+});
+
+app.post("/v1/servers/:uuid/delete", async (req, res) => {
+  if (!validUuid(req, res)) return;
+  const uuid = uuidParam(req);
+  reporter.markExpectedStop(uuid);
+  try {
+    await remove(uuid, config.dataDir);
+    reporter.untrack(uuid);
+    res.json({ ok: true });
+  } catch (e) {
+    console.error("[agent] request failed:", e);
+    res.status(500).json({ ok: false, error: String(e) });
+  }
+});
+
+app.post("/v1/servers/:uuid/resources", async (req, res) => {
+  if (!validUuid(req, res)) return;
+  const { memoryMb, cpuPercent } = req.body as { memoryMb?: number; cpuPercent?: number };
+  try {
+    await updateResources(uuidParam(req), { memoryMb, cpuPercent });
+    const spec = loadSpec(config.dataDir, uuidParam(req));
+    if (spec) {
+      if (memoryMb) spec.memoryMb = memoryMb;
+      if (cpuPercent) spec.cpuPercent = cpuPercent;
+      saveSpec(config.dataDir, spec);
+    }
+    res.json({ ok: true });
+  } catch (e) {
+    console.error("[agent] request failed:", e);
+    res.status(500).json({ ok: false, error: String(e) });
+  }
+});
+
+app.get("/v1/servers/:uuid/logs", async (req, res) => {
+  if (!validUuid(req, res)) return;
+  const lines = Math.min(Number(req.query.lines ?? 200), 2000);
+  res.json({ logs: await logs(uuidParam(req), lines) });
+});
+
+app.get("/v1/servers/:uuid/files", (req, res) => {
+  if (!validUuid(req, res)) return;
+  const rel = String(req.query.path ?? "");
+  const entries = listDir(config.dataDir, uuidParam(req), rel);
+  if (!entries) return res.status(404).json({ error: "not a directory" });
+  res.json({ path: rel, entries });
+});
+
+app.get("/v1/servers/:uuid/file", (req, res) => {
+  if (!validUuid(req, res)) return;
+  const rel = String(req.query.path ?? "");
+  const file = readFile(config.dataDir, uuidParam(req), rel);
+  if (!file) return res.status(404).json({ error: "not found" });
+  if ("tooLarge" in file) return res.status(413).json({ error: "file too large", size: file.size });
+  res.json(file);
+});
+
+app.put("/v1/servers/:uuid/file", (req, res) => {
+  if (!validUuid(req, res)) return;
+  const { path: rel, content, encoding } = req.body as { path?: string; content?: string; encoding?: string };
+  if (!rel || typeof content !== "string") return res.status(400).json({ error: "path and content required" });
+  const ok = writeFile(config.dataDir, uuidParam(req), rel, content, encoding);
+  res.status(ok ? 200 : 403).json({ ok });
+});
+
+app.delete("/v1/servers/:uuid/file", (req, res) => {
+  if (!validUuid(req, res)) return;
+  const rel = String(req.query.path ?? "");
+  res.json({ ok: deletePath(config.dataDir, uuidParam(req), rel) });
+});
+
+// Self-update: pull latest from git, install deps, rebuild, then exit so the
+// start script loop restarts the agent on the new version. Only works when the
+// agent directory is a git checkout (see sync-github.bat / install docs).
+app.post("/self-update", (_req, res) => {
+  res.status(202).json({ ok: true, message: "update started — agent will restart when done" });
+  void (async () => {
+    const { execSync } = await import("node:child_process");
+    const { existsSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    const dir = process.cwd();
+    if (!existsSync(join(dir, ".git"))) {
+      console.error("[self-update] not a git checkout — skipping");
+      return;
+    }
+    try {
+      console.log("[self-update] git pull...");
+      execSync("git pull --ff-only", { cwd: dir, stdio: "inherit", timeout: 120_000 });
+      console.log("[self-update] npm install...");
+      execSync("npm install", { cwd: dir, stdio: "inherit", timeout: 600_000 });
+      console.log("[self-update] npm run build...");
+      execSync("npm run build", { cwd: dir, stdio: "inherit", timeout: 600_000 });
+      console.log("[self-update] done — exiting for restart");
+      setTimeout(() => process.exit(0), 1000);
+    } catch (e) {
+      console.error("[self-update] failed:", e);
+    }
+  })();
+});
+
+const server = config.tls
+  ? https.createServer(
+      { cert: readFileSync(config.tls.cert), key: readFileSync(config.tls.key) },
+      app,
+    )
+  : app;
+
+server.listen(config.port, "0.0.0.0", () => {
+  console.log(`OutbackServers node agent listening on :${config.port} (${config.tls ? "https" : "http"})`);
+  reporter.start();
+});
+
+process.on("SIGTERM", () => {
+  reporter.stop();
+  process.exit(0);
+});
