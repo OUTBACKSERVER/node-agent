@@ -11,7 +11,8 @@ reports heartbeats back to the panel.
 | GET | `/health` | Liveness |
 | POST | `/v1/servers/:uuid/provision` | Create/start container from spec |
 | POST | `/v1/servers/:uuid/start` `/stop` `/restart` | Power actions |
-| POST | `/v1/servers/:uuid/reinstall` | Recreate from stored spec |
+| POST | `/v1/servers/:uuid/reinstall` | Recreate from stored spec (wipes server dir) |
+| POST | `/v1/servers/:uuid/env` | Merge env vars into spec + recreate container, **keeping** server data |
 | POST | `/v1/servers/:uuid/delete` | Remove container + files |
 | POST | `/v1/servers/:uuid/resources` | Update RAM/CPU limits live |
 | GET | `/v1/servers/:uuid/logs?lines=N` | Container logs |
