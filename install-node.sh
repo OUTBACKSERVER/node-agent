@@ -33,7 +33,16 @@ else
   echo "==> Docker already installed: $(docker --version)"
 fi
 
-systemctl enable --now docker
+# Docker Desktop / rootless docker has no docker.service — only enable it
+# when the unit actually exists.
+if systemctl list-unit-files docker.service --no-legend 2>/dev/null | grep -q docker; then
+  systemctl enable --now docker
+elif ! docker info >/dev/null 2>&1; then
+  echo "ERROR: docker.service missing and docker daemon not responding."
+  exit 1
+else
+  echo "==> Docker daemon running without docker.service (Docker Desktop/rootless) — skipping enable"
+fi
 
 # --- Node.js 22 LTS ---
 if ! command -v node >/dev/null 2>&1 || [ "$(node -v | cut -d. -f1 | tr -d v)" -lt 20 ]; then
@@ -84,12 +93,22 @@ EOF
 chmod 600 /etc/outbackservers-agent.env
 
 # --- systemd unit ---
+# Requires=docker.service only exists for docker-ce installs; Docker Desktop
+# and rootless docker have no such unit.
+DOCKER_DEPS=""
+if systemctl list-unit-files docker.service --no-legend 2>/dev/null | grep -q docker; then
+  DOCKER_DEPS="After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service"
+else
+  DOCKER_DEPS="After=network-online.target
+Wants=network-online.target"
+fi
+
 cat > /etc/systemd/system/outbackservers-agent.service <<EOF
 [Unit]
 Description=OutbackServers Node Agent
-After=network-online.target docker.service
-Wants=network-online.target
-Requires=docker.service
+$DOCKER_DEPS
 
 [Service]
 Type=simple
