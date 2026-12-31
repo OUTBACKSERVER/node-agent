@@ -44,17 +44,32 @@ fi
 echo "==> Node $(node -v), npm $(npm -v)"
 
 # --- Agent files ---
+# Bundle layout: either <script_dir>/node-agent/dist (installer next to the
+# agent folder) or <script_dir>/dist (installer inside the agent repo).
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+if [ -d "$SCRIPT_DIR/node-agent/dist" ]; then
+  AGENT_SRC="$SCRIPT_DIR/node-agent"
+elif [ -d "$SCRIPT_DIR/dist" ]; then
+  AGENT_SRC="$SCRIPT_DIR"
+else
+  AGENT_SRC=""
+fi
+
 echo "==> Installing agent to $AGENT_DIR"
 mkdir -p "$AGENT_DIR" "$DATA_DIR/servers"
-# The agent bundle (dist/) is deployed alongside this script or fetched from the panel host.
-if [ -d "$(dirname "$0")/node-agent/dist" ]; then
-  cp -r "$(dirname "$0")/node-agent/dist" "$AGENT_DIR/"
-  cp "$(dirname "$0")/node-agent/package.json" "$AGENT_DIR/" 2>/dev/null || true
+if [ -n "$AGENT_SRC" ]; then
+  cp -r "$AGENT_SRC/dist" "$AGENT_DIR/"
+  cp "$AGENT_SRC/package.json" "$AGENT_DIR/" 2>/dev/null || true
+  cp "$AGENT_SRC/package-lock.json" "$AGENT_DIR/" 2>/dev/null || true
 else
-  echo "ERROR: node-agent/dist not found next to installer."
-  echo "Build it first (npm run build in apps/node-agent) or copy the bundle here."
+  echo "ERROR: node-agent/dist not found."
+  echo "Build it first (npm install && npm run build) or copy the bundle here."
   exit 1
 fi
+
+# Runtime deps (dockerode, express) — devDeps not needed.
+cd "$AGENT_DIR"
+npm install --omit=dev
 
 # --- Environment ---
 cat > /etc/outbackservers-agent.env <<EOF
