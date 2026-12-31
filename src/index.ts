@@ -8,6 +8,7 @@ import {
   type ServerSpec,
 } from "./docker.js";
 import { PanelReporter } from "./reporter.js";
+import { createSnapshot, deleteSnapshot, listSnapshots, restoreSnapshot } from "./snapshots.js";
 
 const config = loadConfig();
 const reporter = new PanelReporter(config);
@@ -171,6 +172,47 @@ app.delete("/v1/servers/:uuid/file", (req, res) => {
   if (!validUuid(req, res)) return;
   const rel = String(req.query.path ?? "");
   res.json({ ok: deletePath(config.dataDir, uuidParam(req), rel) });
+});
+
+app.get("/v1/servers/:uuid/snapshots", (req, res) => {
+  if (!validUuid(req, res)) return;
+  res.json({ snapshots: listSnapshots(config.dataDir, uuidParam(req)) });
+});
+
+app.post("/v1/servers/:uuid/snapshot", async (req, res) => {
+  if (!validUuid(req, res)) return;
+  const { name } = req.body as { name?: string };
+  if (!name || typeof name !== "string") return res.status(400).json({ error: "name required" });
+  try {
+    res.json(await createSnapshot(config.dataDir, uuidParam(req), name));
+  } catch (e) {
+    console.error(`[agent] snapshot ${uuidParam(req)} failed:`, e);
+    res.status(500).json({ ok: false, error: e instanceof Error ? e.message : "snapshot failed" });
+  }
+});
+
+app.post("/v1/servers/:uuid/snapshot/restore", async (req, res) => {
+  if (!validUuid(req, res)) return;
+  const { name } = req.body as { name?: string };
+  if (!name || typeof name !== "string") return res.status(400).json({ error: "name required" });
+  try {
+    res.json(await restoreSnapshot(config.dataDir, uuidParam(req), name));
+  } catch (e) {
+    console.error(`[agent] snapshot restore ${uuidParam(req)} failed:`, e);
+    res.status(500).json({ ok: false, error: e instanceof Error ? e.message : "restore failed" });
+  }
+});
+
+app.delete("/v1/servers/:uuid/snapshot", async (req, res) => {
+  if (!validUuid(req, res)) return;
+  const name = String(req.query.name ?? "");
+  if (!name) return res.status(400).json({ error: "name required" });
+  try {
+    res.json(await deleteSnapshot(config.dataDir, uuidParam(req), name));
+  } catch (e) {
+    console.error(`[agent] snapshot delete ${uuidParam(req)} failed:`, e);
+    res.status(500).json({ ok: false, error: e instanceof Error ? e.message : "delete failed" });
+  }
 });
 
 // Self-update: pull latest from git, install deps, rebuild, then exit so the
