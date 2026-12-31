@@ -3,7 +3,7 @@ import https from "node:https";
 import { readFileSync, existsSync } from "node:fs";
 import { loadConfig } from "./config.js";
 import {
-  provision, start, stop, restart, remove, updateResources,
+  provision, start, stop, restart, remove, updateResources, recreate,
   loadSpec, saveSpec, logs, listDir, readFile, writeFile, deletePath,
   type ServerSpec,
 } from "./docker.js";
@@ -102,6 +102,37 @@ app.post("/v1/servers/:uuid/reinstall", async (req, res) => {
   } catch (e) {
     console.error(`[agent] reinstall ${uuidParam(req)} failed:`, e);
     res.status(500).json({ ok: false, error: e instanceof Error ? e.message : "reinstall failed" });
+  }
+});
+
+// Merge env vars into the stored spec, then recreate the container from it.
+// Unlike /reinstall this keeps the server's data directory (world, plugins).
+app.post("/v1/servers/:uuid/env", async (req, res) => {
+  if (!validUuid(req, res)) return;
+  const uuid = uuidParam(req);
+  const { env, restart: shouldRestart } = req.body as { env?: Record<string, string>; restart?: boolean };
+  const spec = loadSpec(config.dataDir, uuid);
+  if (!spec) return res.status(404).json({ ok: false, error: "no spec stored for server" });
+  if (!env || typeof env !== "object" || Array.isArray(env)) {
+    return res.status(400).json({ ok: false, error: "env object required" });
+  }
+  for (const [k, v] of Object.entries(env)) {
+    if (!/^[A-Za-z0-9_]{1,64}$/.test(k)) continue;
+    spec.env[k] = String(v).slice(0, 1024);
+  }
+  saveSpec(config.dataDir, spec);
+  reporter.markExpectedStop(uuid);
+  try {
+    if (shouldRestart === false) {
+      res.json({ ok: true, applied: true, restart: false });
+      return;
+    }
+    const result = await recreate(uuid, config.dataDir);
+    reporter.trackServer(spec);
+    res.json(result);
+  } catch (e) {
+    console.error(`[agent] env update ${uuid} failed:`, e);
+    res.status(500).json({ ok: false, error: e instanceof Error ? e.message : "env update failed" });
   }
 });
 

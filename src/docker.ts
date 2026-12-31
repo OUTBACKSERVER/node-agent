@@ -180,6 +180,23 @@ export async function remove(uuid: string, dataDir: string) {
   return { ok: true };
 }
 
+// Recreate the container from the stored spec while keeping the server's
+// data directory (world, plugins, mods, configs) intact. Used for software
+// changes where `reinstall` would wipe everything.
+export async function recreate(uuid: string, dataDir: string) {
+  const spec = loadSpec(dataDir, uuid);
+  if (!spec) throw new Error("no spec stored for server");
+  try {
+    const c = await getContainer(uuid);
+    const info = await c.inspect();
+    if (info.State.Running) await c.stop({ t: 30 });
+    await c.remove({ force: true });
+  } catch {
+    // container already gone — provision will create it fresh
+  }
+  return provision(spec, dataDir);
+}
+
 export async function updateResources(uuid: string, spec: Partial<Pick<ServerSpec, "memoryMb" | "cpuPercent">>) {
   const c = await getContainer(uuid);
   await c.update({
