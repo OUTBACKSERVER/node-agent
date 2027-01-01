@@ -4,7 +4,7 @@ import { readFileSync, existsSync } from "node:fs";
 import { loadConfig } from "./config.js";
 import {
   provision, start, stop, restart, remove, updateResources, recreate,
-  loadSpec, saveSpec, logs, listDir, readFile, writeFile, deletePath,
+  loadSpec, saveSpec, logs, listDir, readFile, writeFile, deletePath, extractZip,
   type ServerSpec,
 } from "./docker.js";
 import { PanelReporter } from "./reporter.js";
@@ -204,6 +204,34 @@ app.delete("/v1/servers/:uuid/file", (req, res) => {
   const rel = String(req.query.path ?? "");
   res.json({ ok: deletePath(config.dataDir, uuidParam(req), rel) });
 });
+
+// Upload a zip (e.g. a Minecraft world) and extract it into a directory
+// inside the server's data volume. Body = raw zip bytes; ?dir= target
+// (default "world"), ?replace=0 to merge instead of wiping the folder.
+app.post(
+  "/v1/servers/:uuid/world",
+  express.raw({ type: () => true, limit: "512mb" }),
+  (req, res) => {
+    if (!validUuid(req, res)) return;
+    const zip = req.body as Buffer;
+    if (!Buffer.isBuffer(zip) || zip.length === 0) {
+      return res.status(400).json({ ok: false, error: "zip body required" });
+    }
+    const dir = String(req.query.dir ?? "world").replace(/^\/+|\/+$/g, "") || "world";
+    if (!/^[a-zA-Z0-9_-]{1,64}(\/[a-zA-Z0-9_-]{1,64})*$/.test(dir)) {
+      return res.status(400).json({ ok: false, error: "invalid dir" });
+    }
+    try {
+      const result = extractZip(config.dataDir, uuidParam(req), dir, zip, {
+        replace: req.query.replace !== "0",
+      });
+      res.json(result);
+    } catch (e) {
+      console.error(`[agent] world upload ${uuidParam(req)} failed:`, e);
+      res.status(500).json({ ok: false, error: e instanceof Error ? e.message : "extract failed" });
+    }
+  },
+);
 
 app.get("/v1/servers/:uuid/snapshots", (req, res) => {
   if (!validUuid(req, res)) return;

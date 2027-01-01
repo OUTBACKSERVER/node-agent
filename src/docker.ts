@@ -1,4 +1,5 @@
 import Docker from "dockerode";
+import AdmZip from "adm-zip";
 import { mkdirSync, existsSync, readFileSync, writeFileSync, readdirSync, statSync, rmSync } from "node:fs";
 import path from "node:path";
 
@@ -271,4 +272,40 @@ export function deletePath(dataDir: string, uuid: string, rel: string) {
   if (!p || p === serverDir(dataDir, uuid)) return false;
   rmSync(p, { recursive: true, force: true });
   return true;
+}
+
+// ---- world/folder zip upload ----
+
+export function extractZip(dataDir: string, uuid: string, dir: string, zip: Buffer, opts: { replace?: boolean } = {}) {
+  const target = safePath(dataDir, uuid, dir);
+  if (!target) throw new Error("invalid target directory");
+  const archive = new AdmZip(zip);
+  const entries = archive.getEntries().filter((e) => !e.isDirectory);
+  if (entries.length === 0) throw new Error("zip contains no files");
+  if (entries.length > 200_000) throw new Error("zip has too many files");
+
+  // If every file shares the same top-level folder (e.g. "world/level.dat"),
+  // strip it so the contents land directly in the target dir.
+  const firstSeg = (n: string) => n.split("/")[0];
+  const names = entries.map((e) => e.entryName.replace(/\\/g, "/").replace(/^\/+/, ""));
+  const root = firstSeg(names[0]);
+  const stripRoot = names.every((n) => n.startsWith(root + "/")) && names.every((n) => n.split("/").length > 1);
+  const prefix = stripRoot ? root + "/" : "";
+
+  if (opts.replace !== false) rmSync(target, { recursive: true, force: true });
+  mkdirSync(target, { recursive: true });
+
+  let files = 0;
+  let bytes = 0;
+  for (let i = 0; i < entries.length; i++) {
+    const rel = names[i].slice(prefix.length);
+    if (!rel || rel.split("/").includes("..")) continue;
+    const dest = path.join(target, rel);
+    if (!dest.startsWith(target + path.sep)) continue;
+    mkdirSync(path.dirname(dest), { recursive: true });
+    writeFileSync(dest, entries[i].getData());
+    files++;
+    bytes += entries[i].header.size;
+  }
+  return { ok: true, dir, files, bytes };
 }
