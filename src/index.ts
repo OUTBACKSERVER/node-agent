@@ -1,10 +1,15 @@
 import express from "express";
 import https from "node:https";
-import { readFileSync, existsSync } from "node:fs";
+import { readFileSync, existsSync, createWriteStream, mkdirSync, rmSync } from "node:fs";
+import { spawn, execFile } from "node:child_process";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
 import { loadConfig } from "./config.js";
 import {
   provision, start, stop, restart, remove, updateResources, recreate,
   loadSpec, saveSpec, logs, listDir, readFile, writeFile, deletePath, extractZip,
+  serverDir,
   type ServerSpec,
 } from "./docker.js";
 import { PanelReporter } from "./reporter.js";
@@ -277,6 +282,67 @@ app.delete("/v1/servers/:uuid/snapshot", async (req, res) => {
 // Self-update: pull latest from git, install deps, rebuild, then exit so the
 // start script loop restarts the agent on the new version. Only works when the
 // agent directory is a git checkout (see sync-github.bat / install docs).
+// Export a server's whole data dir (spec.json + world + files) as a .tar.gz
+// stream for cross-node transfers.
+app.get("/v1/servers/:uuid/export", (req, res) => {
+  if (!validUuid(req, res)) return;
+  const dir = serverDir(config.dataDir, uuidParam(req));
+  if (!existsSync(dir)) return res.status(404).json({ error: "server not found" });
+  res.setHeader("Content-Type", "application/gzip");
+  res.setHeader("Content-Disposition", `attachment; filename="${uuidParam(req)}.tar.gz"`);
+  const tar = spawn("tar", ["-czf", "-", "-C", dir, "."], { stdio: ["ignore", "pipe", "pipe"] });
+  tar.stdout.pipe(res);
+  tar.stderr.on("data", (d) => console.error(`[agent] export ${uuidParam(req)}:`, String(d).slice(0, 300)));
+  tar.on("error", (e) => {
+    console.error(`[agent] export ${uuidParam(req)} failed:`, e.message);
+    if (!res.headersSent) res.status(500).json({ error: "export failed" });
+    else res.destroy();
+  });
+  tar.on("close", (code) => {
+    if (code !== 0 && !res.headersSent) res.status(500).json({ error: `tar exited ${code}` });
+    res.end();
+  });
+  req.on("close", () => tar.kill());
+});
+
+const execFileAsync = promisify(execFile);
+
+// Import a .tar.gz produced by /export into this node's data dir, then
+// re-provision the container from the bundled spec.json.
+app.post("/v1/servers/:uuid/import", (req, res) => {
+  if (!validUuid(req, res)) return;
+  const uuid = uuidParam(req);
+  const tmp = path.join(tmpdir(), `obs-import-${uuid}-${Date.now()}.tgz`);
+  const ws = createWriteStream(tmp);
+  req.pipe(ws);
+  ws.on("error", (e) => {
+    console.error(`[agent] import ${uuid} write failed:`, e.message);
+    res.status(500).json({ ok: false, error: "import failed" });
+  });
+  ws.on("finish", () => {
+    void (async () => {
+      try {
+        const dir = serverDir(config.dataDir, uuid);
+        mkdirSync(dir, { recursive: true });
+        await execFileAsync("tar", ["-xzf", tmp, "-C", dir, "--no-same-owner"], {
+          timeout: 10 * 60_000,
+          maxBuffer: 8 * 1024 * 1024,
+        });
+        rmSync(tmp, { force: true });
+        const spec = loadSpec(config.dataDir, uuid);
+        if (!spec) return res.json({ ok: true, provisioned: false, error: "no spec.json in archive" });
+        const result = await provision(spec, config.dataDir);
+        reporter.trackServer(spec);
+        res.json({ ...result, ok: true, provisioned: true });
+      } catch (e) {
+        rmSync(tmp, { force: true });
+        console.error(`[agent] import ${uuid} failed:`, e);
+        res.status(500).json({ ok: false, error: e instanceof Error ? e.message : "import failed" });
+      }
+    })();
+  });
+});
+
 app.post("/self-update", (_req, res) => {
   res.status(202).json({ ok: true, message: "update started — agent will restart when done" });
   void (async () => {
